@@ -1,9 +1,12 @@
 import argparse
 import hashlib
+from collections.abc import Callable
 from pathlib import Path
-from typing import Any, Callable, TypeVar
+from typing import Any, TypeVar
 
 import yaml
+
+from src.core.files import write_yaml
 
 Rule = dict[str, Any]
 KindFunction = Callable[[str, Any], Any]
@@ -59,39 +62,36 @@ def _load_specs(spec_path: Path) -> dict:
     return data
 
 
-def _generate_hex_hash(profile_id: str, encoding='utf-8') -> str:
-    return hashlib.sha256(profile_id.encode(encoding=encoding)).hexdigest()
+SPEC = Path("configs/profile_specs.yml")
+DEFAULT_PROFILE = Path("configs/profiles/current.yaml")
 
 
-# TODO delete?
-def profile_fields(specification: dict) -> frozenset[str]:
-    return frozenset(rule["field"] for rule in specification["fields"])
-
-
-def generate_profile(h: str, out_path: Path, specification_path: Path) -> None:
-    specification = _load_specs(specification_path)
-    data: dict[str, dict[str, Any]] = dict()
-    for rule in specification["fields"]:
+def from_hash(student_hash: str, specs: Path = SPEC) -> dict:
+    if len(student_hash) != 64 or any(ch not in "0123456789abcdef" for ch in student_hash):
+        raise ValueError("Invalid SHA-256")
+    profile = {}
+    for rule in _load_specs(specs)["fields"]:
         section, field = rule["field"].split(".")
-        if section not in data:
-            data[section] = dict()
-        data[section][field] = _KINDS[rule["kind"]](h, rule)
+        profile.setdefault(section, {})[field] = _KINDS[rule["kind"]](student_hash, rule)
+    return profile
 
-    with out_path.open("w", encoding="utf-8") as f:
-        yaml.dump(data, f, allow_unicode=True, sort_keys=False)
+
+def generate_profile(student_id: str) -> dict:
+    normalized = "".join(student_id.split())
+    if not normalized:
+        raise ValueError("Empty student ID")
+    return from_hash(hashlib.sha256(normalized.encode()).hexdigest())
 
 
 def main():
-    parser = argparse.ArgumentParser(description='Generate a profile file')
-    parser.add_argument('--id', required=True, type=str)
-    parser.add_argument('--out', required=False, type=str, default=None)
-    parser.add_argument('--specs', required=False, type=str, default=None)
-
+    parser = argparse.ArgumentParser(description="Generate an anonymous profile")
+    parser.add_argument("--student-id", "--id", required=True)
+    parser.add_argument("--out", type=Path, default=DEFAULT_PROFILE)
     args = parser.parse_args()
-    hex_hash = _generate_hex_hash(args.id)
-    specs_path = args.specs or f'./configs/profile_specs.yml'
-    out_path = args.out or f'./configs/profiles/{hex_hash}.yml'
-    generate_profile(hex_hash, Path(out_path), Path(specs_path))
+    profile = generate_profile(args.student_id)
+    write_yaml(args.out, profile)
+    print(profile["profile"]["id"], args.out)
 
-if __name__ == '__main__':
+
+if __name__ == "__main__":
     main()

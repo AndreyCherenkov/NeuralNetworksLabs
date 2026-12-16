@@ -1,67 +1,63 @@
 import argparse
-import json
 from pathlib import Path
 
-import yaml
+from src.core.config_resolver import DEFAULT_CONFIG, Config, resolve_config
+from src.core.files import digest, read_json, write_json
+from src.core.split import get_split_data_indexes
+from src.data.cifar10 import BATCH_FILES, FOLDER, TRAIN_BATCHES, hashes, prepare, read_batches
 
-from data.loaders import load_dataset
-from core.split import get_split_data_indexes
-
-_ROOT_DIR = Path(__file__).resolve().parents[1]
-
-
-def _get_labels(dataset) -> list[int]:
-    if hasattr(dataset, "targets"):
-        return list(dataset.targets)
-    if hasattr(dataset, "labels"):
-        return list(dataset.labels)
-
-    raise AttributeError(
-        f"{type(dataset).__name__} has no targets or labels attribute"
-    )
+ROLES = ("train", "val", "cal", "test")
 
 
-def _resolve_split_manifest(base_cfg_path: Path) -> None:
-    base_cfg = yaml.safe_load(base_cfg_path.read_text())
-    labels = _get_labels(load_dataset(base_cfg, True))
+def validate_split(cfg: Config, manifest: dict):
+    parts = manifest["indices"]
+    spec = cfg.data.split
+    if spec.seed != manifest["split_seed"] or spec.version != manifest["version"]:
+        raise ValueError("Split specification changed. Choose a new manifest path.")
+    for role in ROLES:
+        if len(parts[role]) != getattr(spec, role + "_size"):
+            raise ValueError(f"Unexpected size of {role}")
+    union = parts["train"] + parts["val"] + parts["cal"]
+    if sorted(union) != list(range(len(union))) or parts["test"] != list(range(spec.test_size)):
+        raise ValueError("Overlapping, missing or invalid indices")
+    if digest(parts) != manifest["split_fingerprint"]:
+        raise ValueError("Split hash mismatch")
 
-    split_data = base_cfg["data"]["split"]
-    roles = get_split_data_indexes(base_cfg, labels)
-    roles["test"] = list(range(split_data["test_size"]))
 
+def ensure_split(cfg: Config) -> dict:
+    path = Path(cfg.data.split.manifest)
+    root = Path(cfg.data.root)
+    if not path.exists() or not all((root / FOLDER / name).is_file() for name in BATCH_FILES):
+        prepare(root)
+    if path.exists():
+        manifest = read_json(path)
+        validate_split(cfg, manifest)
+        return manifest
+    folder = root / FOLDER
+    _, labels = read_batches(folder, TRAIN_BATCHES)
+    parts = get_split_data_indexes(cfg.model_dump(), labels)
+    parts["test"] = list(range(cfg.data.split.test_size))
+    files = hashes(folder)
     manifest = {
-        "dataset": base_cfg["data"]["name"],
-        "version": split_data["version"],
-        "split_seed": split_data["seed"],
-        "sizes": {
-            "train": split_data["train_size"],
-            "val": split_data["val_size"],
-            "cal": split_data["cal_size"],
-            "test": split_data["test_size"],
-        },
-        "indices": roles,
+        "dataset": cfg.data.name,
+        "version": cfg.data.split.version,
+        "split_seed": cfg.data.split.seed,
+        "method": "class-stratified, image, official test",
+        "indices": parts,
+        "sizes": {k: len(v) for k, v in parts.items()},
+        "split_fingerprint": digest(parts),
+        "files": files,
+        "data_fingerprint": digest(files),
     }
-
-    out_path = Path(_ROOT_DIR / split_data["manifest"])
-
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-
-    with out_path.open("w", encoding="utf-8") as f:
-        json.dump(manifest, f, indent=2, ensure_ascii=False)
+    validate_split(cfg, manifest)
+    write_json(path, manifest)
+    return manifest
 
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--base_cfg", type=str, required=False)
-    args = parser.parse_args()
-
-    base_cfg_path = (
-        Path(args.base_cfg)
-        if args.base_cfg
-        else _ROOT_DIR / "configs" / "lab0.yml"
-    )
-
-    _resolve_split_manifest(base_cfg_path)
+    parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG)
+    print(ensure_split(resolve_config(parser.parse_args().config))["sizes"])
 
 
 if __name__ == "__main__":

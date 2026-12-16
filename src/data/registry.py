@@ -1,20 +1,13 @@
-from typing import Callable
+from collections.abc import Callable
 
-from torch.utils.data import Dataset
+DATASET_REGISTRY: dict[str, Callable] = {}
 
-DatasetFactory = Callable[..., Dataset]
 
-DATASET_REGISTRY: dict[str, DatasetFactory] = {}
-
-def register_dataset(name: str, dataset_factory: DatasetFactory) -> None:
+def register_dataset(name: str, factory: Callable) -> None:
     if name in DATASET_REGISTRY:
-        raise ValueError(f"Dataset {name} is already registered")
-    DATASET_REGISTRY[name] = dataset_factory
+        raise ValueError(f"Dataset {name} already registered")
+    DATASET_REGISTRY[name] = factory
 
-def get_dataset_factory(name: str) -> DatasetFactory:
-    try :
-        return DATASET_REGISTRY[name]
-    except KeyError:
-        raise ValueError(
-            f"Unknown dataset {name}. Available datasets are {list(DATASET_REGISTRY.keys())}"
-        ) from None ## TODO zachem?
+
+def get_dataset_factory(name: str) -> Callable:
+    return DATASET_REGISTRY[name]

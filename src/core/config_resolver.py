@@ -1,94 +1,147 @@
+"""Resolve a profile and mode into a validated, self-contained configuration."""
+
 from copy import deepcopy
 from pathlib import Path
-from typing import Any, Mapping
-from datetime import datetime
+from typing import Literal
 
-import yaml
+from pydantic import BaseModel, ConfigDict, Field, NonNegativeInt, PositiveFloat, PositiveInt
 
-_UNKNOWN_PLACEHOLDER = "??"
+from src.core.files import read_yaml
+from src.profile_gen import DEFAULT_PROFILE, from_hash
+
+DEFAULT_CONFIG = Path("configs/lab0.yaml")
+
+
+class Section(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+
+class Experiment(Section):
+    name: str
+    deterministic: bool
+    threads: PositiveInt
+    seed_offset: NonNegativeInt
+    seed: NonNegativeInt
+
+
+class Profile(Section):
+    id: str
+    student_id_hash: str
+    base_seed: NonNegativeInt
+
+
+class Split(Section):
+    manifest: str
+    version: str
+    seed: NonNegativeInt
+    train_size: PositiveInt
+    val_size: PositiveInt
+    cal_size: PositiveInt
+    test_size: PositiveInt
+
+
+class Data(Section):
+    name: Literal["cifar10"]
+    root: str
+    train_fraction: float = Field(gt=0, le=1)
+    num_workers: NonNegativeInt
+    pool: Literal[1, 2, 4, 8]
+    split: Split
+
+
+class Model(Section):
+    name: Literal["small_cnn"]
+    width: PositiveInt
+    depth: PositiveInt
+    hidden_multiplier: PositiveInt
+
+
+class Optimizer(Section):
+    name: Literal["adamw", "sgd"]
+    learning_rates: dict[str, PositiveFloat]
+    lr: PositiveFloat
+    momentum: float = Field(ge=0, lt=1)
+    weight_decay: float = Field(ge=0)
+
+
+class Scheduler(Section):
+    name: Literal["step", "cosine"]
+    step_size: PositiveInt
+    gamma: PositiveFloat
+
+
+class Train(Section):
+    epochs: PositiveInt
+    batch_size: PositiveInt
+    amp: bool
+
+
+class Device(Section):
+    name: Literal["cpu", "cuda"]
+
+
+class Logging(Section):
+    root: str
+    save_every: PositiveInt
+
+
+class Profiling(Section):
+    batch_sizes: list[PositiveInt]
+    warmup: int = Field(ge=10)
+    repeats: int = Field(ge=30)
+    max_repeats: PositiveInt
+    cv_limit: PositiveFloat
+
+
+class Config(Section):
+    experiment: Experiment
+    profile: Profile
+    data: Data
+    model: Model
+    optimizer: Optimizer
+    scheduler: Scheduler
+    train: Train
+    device: Device
+    logging: Logging
+    profiling: Profiling
+
+    @property
+    def mode(self) -> str:
+        if self.train.amp or self.data.num_workers or not self.experiment.deterministic:
+            return "C"
+        return "A" if self.device.name == "cpu" else "B"
+
+
+def merge(base: dict, overlay: dict) -> dict:
+    result = deepcopy(base)
+    for key, value in overlay.items():
+        if isinstance(value, dict) and isinstance(result.get(key), dict):
+            result[key] = merge(result[key], value)
+        else:
+            result[key] = value
+    return result
+
 
 def resolve_config(
-        base_config: Path,
-        profile_path: Path | None = None,
-        mode_path: Path | None = None,
-        out_path: Path | None = None,
-) -> dict[str, Any]:
-    root_dir = Path(__file__).resolve().parents[2]
-
-    if profile_path is None:
-        profiles_dir = root_dir / "configs/profiles"
-        profiles = sorted(profiles_dir.glob("*.yml"))
-        if not profiles:
-            raise FileNotFoundError(f"No profiles found in {profiles_dir}")
-        profile_path = profiles[0]
-
-    if mode_path is None:
-        mode_dir = root_dir / "configs/modes"
-        profiles = sorted(mode_dir.glob("*.yml"))
-        if not profiles:
-            raise FileNotFoundError(f"No modes found in {mode_dir}")
-        mode_path = mode_dir / profiles[0]
-
-    base_config = _read_yaml(base_config)
-    profile = _read_yaml(profile_path)
-    mode = _read_yaml(mode_path)
-
-    resolved = _resolve_config(base_config, profile, mode)
-
-    profile_id = profile["profile"]["id"]
-    device = resolved["device"]["name"]
-    stamp = datetime.now().strftime("%y.%m.%d")
-
-    if out_path is None:
-        out_path = root_dir / f"runs/lab0/{profile_id}_{device}_{stamp}/resolved.config.yml"
-
-    _save_config(resolved, out_path)
-
-    return resolved
-
-def _read_yaml(path: Path, encoding: str = "utf-8") -> dict[str, Any]:
-    return yaml.safe_load(path.read_text(encoding=encoding))
-
-
-def _deep_merge(
-        base: Mapping[str, Any],
-        override: Mapping[str, Any],
-) -> dict[str, Any]:
-    result = deepcopy(dict(base))
-    for key, value in override.items():
-        if key not in result:
-            continue
-        current = result[key]
-        if isinstance(current, Mapping) and isinstance(value, Mapping):
-            result[key] = _deep_merge(current, value)
-        else:
-            result[key] = deepcopy(value)
-    return result
-
-##TODO КОСТЫЛЬ, ВЫПИЛИТЬ
-def _profile_extra(
-        base: dict[str, Any],
-        override: Mapping[str, Any],
-) -> dict[str, Any]:
-    result = deepcopy(base)
-    result["experiment"]["seed"] = override["profile"]["base_seed"]
-    return result
-
-
-def _resolve_config(
-        base_config: dict[str, Any],
-        profile: dict[str, Any],
-        mode: dict[str, Any],
-) -> dict[str, Any]:
-    base_config = _deep_merge(base_config, profile)
-    base_config = _deep_merge(base_config, mode)
-    base_config = _profile_extra(base_config, profile)
-
-    return base_config
-
-
-def _save_config(resolved_config: dict[str, Any], out_path: Path) -> None:
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    with out_path.open("w", encoding="utf-8") as f:
-        yaml.dump(resolved_config, f, allow_unicode=True, sort_keys=False)
-
+    base_config: Path = DEFAULT_CONFIG,
+    profile_path: Path = DEFAULT_PROFILE,
+    mode_path: Path | None = None,
+    *,
+    offset: int | None = None,
+    workers: int | None = None,
+) -> Config:
+    profile = read_yaml(profile_path)
+    if profile != from_hash(profile["profile"]["student_id_hash"]):
+        raise ValueError("Profile does not match the SHA-256 rules")
+    base = read_yaml(base_config)
+    overrides = read_yaml(mode_path) if mode_path else {}
+    cfg = merge(merge(base, overrides), profile)
+    experiment = cfg["experiment"]
+    if offset is not None:
+        experiment["seed_offset"] = offset
+    experiment["seed"] = cfg["profile"]["base_seed"] + experiment["seed_offset"]
+    if workers is not None:
+        cfg["data"]["num_workers"] = workers
+    optimizer = cfg["optimizer"]
+    optimizer["lr"] = optimizer["learning_rates"][optimizer["name"]]
+    return Config.model_validate(cfg)

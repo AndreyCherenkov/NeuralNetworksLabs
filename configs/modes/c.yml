@@ -1,3 +1,4 @@
-device: 'cpu'
-deterministic: false
-amp: true
+device: {name: cuda}
+data: {num_workers: 0}
+experiment: {deterministic: true}
+train: {amp: true}

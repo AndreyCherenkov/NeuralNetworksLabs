@@ -1,119 +1,68 @@
+"""One training run, or an explicit continuation of an existing run."""
+
+import argparse
 from pathlib import Path
-from typing import Any
 
-import torch
-from torch import nn
-
-from core.config_resolver import resolve_config
-from core import seed
-from data.loaders import make_train_loader
-from model.loader import init_model
-
-
-def _read_config(
-        base_config: Path,
-        profile_path: Path | None = None,
-        mode_path: Path | None = None,
-        out_path: Path | None = None
-) -> dict[str, Any]:
-    return resolve_config(base_config)
-
-# TODO optimizer registry
-def _init_optimizer(config: dict[str, Any], model: torch.nn.Module) -> torch.optim.Optimizer:
-    name = config["optimizer"]["name"]
-    match name:
-        case "adamw":
-            return torch.optim.AdamW(
-                model.parameters(),
-                lr=config["optimizer"]["lr"],
-                weight_decay=config["optimizer"]["weight_decay"],
-            )
-        case "sgd":
-            return torch.optim.SGD(
-                model.parameters(),
-                lr=config["optimizer"]["lr"],
-                weight_decay=config["optimizer"]["weight_decay"],
-            )
-        case _:
-            raise ValueError(f"Unknown optimizer {name}")
-
-# TODO schediler registry
-def _init_scheduler(config: dict[str, Any]):
-    name = config["scheduler"]["name"]
-    match name:
-        case "step":
-            return torch.optim.lr_scheduler.StepLR
-        case "cosine":
-            return torch.optim.lr_scheduler.CosineAnnealingLR()
-        case _:
-            raise ValueError(f"Unknown scheduler {name}")
+from src.core.config_resolver import DEFAULT_CONFIG, Config, resolve_config
+from src.core.files import read_json, read_yaml
+from src.core.manifest_resolver import start_run
+from src.core.seed import set_state
+from src.data.loaders import Data, load_data
+from src.engine import checkpoint
+from src.engine.trainer import Trainer, history, summary
+from src.profile_gen import DEFAULT_PROFILE
 
 
-def _set_state(config: dict[str, Any], seed_increment: int = 0) -> None:
-    seed.set_seed(config, seed_increment)
-    seed.set_deterministic(config)
+def run(cfg: Config, data: Data | None = None, *, until: int | None = None) -> Path:
+    set_state(cfg)
+    if data is None:
+        data = load_data(cfg)
+    engine = Trainer(cfg, data)
+    path = start_run(cfg, data, engine.model)
+    engine.fit(path, until)
+    return path
 
-##TODO отрефакторить под разные датасеты, добавить опцианальные пути к профилю и режиму
-def _train(cfg_path: Path):
-    config = resolve_config(cfg_path)
 
-    _set_state(config)
+def saved_config(path: Path) -> Config:
+    return Config.model_validate(read_yaml(path / "config.resolved.yaml"))
 
-    device = torch.device(config["device"]["name"])
 
-    model = init_model(config).to(device)
-    criterion = nn.CrossEntropyLoss()
-    optimizer = _init_optimizer(config, model)
-    #TODO scheduler
+def resume(path: Path) -> Path:
+    cfg = saved_config(path)
+    set_state(cfg)
+    data = load_data(cfg)
+    if (
+        data.split["split_fingerprint"]
+        != read_json(path / "manifest.json")["data"]["split_fingerprint"]
+    ):
+        raise ValueError("Split changed since checkpoint")
+    engine = Trainer(cfg, data)
+    checkpoint.restore(engine, checkpoint.load(path / "checkpoints/last.pt"))
+    engine.first_batch = summary(path)["first_batch"]
+    if len(history(path)) != engine.progress.epoch:
+        raise ValueError("History does not match checkpoint epoch")
+    engine.fit(path)
+    return path
 
-    epochs = config["train"]["epochs"]
-
-    train_loader = make_train_loader(config)
-
-    print(f"Training with {epochs} epochs starting") #TODO в логер
-    for epoch in range(epochs):
-        model.train()
-
-        total_loss = 0.0
-        total_correct = 0.0
-        total_samples = 0.0 ##TODO for what?
-
-        for data, labels in train_loader:
-            data, labels = data.to(device), labels.to(device)
-
-            optimizer.zero_grad()
-
-            output = model(data)
-            loss = criterion(output, labels)
-
-            loss.backward()
-            optimizer.step()
-
-        #TODO вынести в логер; LOGER START
-            batch_size = labels.size(0)
-            total_loss += loss.item() * batch_size
-            total_correct += (
-                    output.argmax(dim=1) == labels
-            ).sum().item()
-            total_samples += batch_size
-
-        epoch_loss = total_loss / total_samples
-        epoch_accuracy = total_correct / total_samples
-
-        print(
-            f"Epoch [{epoch + 1}/{epochs}] "
-            f"Loss: {epoch_loss:.4f} "
-            f"Accuracy: {epoch_accuracy:.2%}"
-        )
-        #LOGER END
-
-    return model
 
 def main():
-    path = Path("../configs/lab0.yml")
-    _train(path)
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG)
+    parser.add_argument("--profile", type=Path, default=DEFAULT_PROFILE)
+    parser.add_argument("--mode", type=Path)
+    parser.add_argument("--seed-offset", type=int)
+    parser.add_argument("--workers", type=int)
+    parser.add_argument("--until", type=int)
+    parser.add_argument("--resume", type=Path, help="Existing run directory")
+    args = parser.parse_args()
+    if args.resume:
+        print(resume(args.resume))
+        return
+    cfg = resolve_config(
+        args.config, args.profile, args.mode, offset=args.seed_offset, workers=args.workers
+    )
+    print(run(cfg, until=args.until))
+
 
 if __name__ == "__main__":
     main()
-    #TODO args
-

@@ -1,0 +1,15 @@
+/data/
+.venv/
+__pycache__/
+*.py[cod]
+*.pt
+*.pth
+.pytest_cache/
+.ruff_cache/
+*.egg-info/
+runs/*/checkpoints/
+runs/*/plots/
+build/
+dist/
+
+history.bundle

@@ -1,0 +1,41 @@
+experiment:
+  name: lab0_cifar10
+  deterministic: true
+  threads: 1
+  seed_offset: 0
+data:
+  name: cifar10
+  root: data
+  num_workers: 0
+  pool: 4
+  split:
+    manifest: configs/splits/cifar10_v1.json
+    version: v1
+    seed: 20261019
+    train_size: 43000
+    val_size: 5000
+    cal_size: 2000
+    test_size: 10000
+model:
+  name: small_cnn
+  hidden_multiplier: 4
+optimizer:
+  learning_rates: {adamw: 0.003, sgd: 0.05}
+  momentum: 0.9
+  weight_decay: 0.0001
+scheduler:
+  step_size: 5
+  gamma: 0.5
+train:
+  epochs: 12
+  amp: false
+device:
+  name: cpu
+logging:
+  root: runs
+  save_every: 1
+profiling:
+  warmup: 15
+  repeats: 100
+  cv_limit: 0.10
+  max_repeats: 400
